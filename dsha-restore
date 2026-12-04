@@ -1,0 +1,278 @@
+#!/usr/bin/env python3
+# dsha-restore —— dsh-dsha-archive 归档的只读查询、恢复与校验（2026-12-04）
+#
+# 用法：
+#   dsha-restore list   <项目号> <相对路径>              列出该文件出现过的轮次与版本
+#   dsha-restore file   <项目号> <相对路径> [--turn N] [--version 文件名] [--to 目录] [--force]
+#   dsha-restore turn   <项目号> <轮次> [--to 目录] [--force]
+#   dsha-restore verify <项目号>                       按 MANIFEST.sha256 全量校验
+#
+# 边界：只读归档目录；恢复一律写到独立目录（默认 ./dsha-restore-<时间>），不覆盖工作区。
+
+import argparse, hashlib, os, re, shutil, sys, time
+
+# 归档根：默认 Android 路径；其它环境用 DSHA_ARCHIVE_ROOT 覆盖（PC/服务器必须覆盖）。
+ROOT = os.environ.get("DSHA_ARCHIVE_ROOT", "/storage/emulated/0/Download/DSHA/项目编号")
+
+
+def die(msg):
+    print(f"错误：{msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def project_dir(arg):
+    if not os.path.isdir(ROOT):
+        die(f"归档根不存在：{ROOT}；请用 DSHA_ARCHIVE_ROOT 指定可读目录")
+    if not os.access(ROOT, os.R_OK | os.X_OK):
+        die(f"无权限读取归档根：{ROOT}（当前用户 {os.environ.get('USER', '?')}）")
+    """定位项目目录：支持「完整目录名 / 会话 ID / 数字别名」。"""
+    arg = str(arg)
+    # 只允许单层目录名/会话ID/数字别名：绝对路径、分隔符、.. 一律拒绝。
+    if arg in ("", ".", "..") or arg.startswith("/") or "/" in arg or "\\" in arg or os.path.basename(arg) != arg:
+        die(f"项目参数非法（只接受单层目录名/会话ID/数字）：{arg}")
+    direct = os.path.join(ROOT, arg)
+    if os.path.isdir(direct):
+        return direct
+    # 会话 ID（可带或不带 session- 前缀）→ 找 <时间>_session-<id>
+    sid = arg if arg.startswith("session-") else f"session-{arg}"
+    suffix = "_" + sid
+    try:
+        for name in os.listdir(ROOT):
+            if name.endswith(suffix) and os.path.isdir(os.path.join(ROOT, name)):
+                return os.path.join(ROOT, name)
+    except OSError:
+        pass
+    # 登记表兜底（兼容早期数字目录）：<sessionId>\t<目录名>\t<时间>
+    # 登记表默认放当前用户 home（非 root 也能用）；可用 DSHA_ARCHIVE_REGISTRY 覆盖。
+    reg = os.environ.get("DSHA_ARCHIVE_REGISTRY") or os.path.expanduser("~/.agents/dsha-projects.tsv")
+    try:
+        with open(reg, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                cols = line.rstrip("\n").split("\t")
+                if len(cols) >= 2 and cols[0].strip() == sid:
+                    d = os.path.join(ROOT, cols[1].strip())
+                    if os.path.isdir(d):
+                        return d
+    except OSError:
+        pass
+    die(f"项目不存在：{direct}（也找不到会话 {sid} 对应的目录）")
+
+
+def safe_rel(rel):
+    """校验归档内相对路径：拒绝绝对路径、反斜杠、.. 段与空段。"""
+    if not isinstance(rel, str) or rel == "":
+        die("相对路径不能为空")
+    if rel.startswith("/") or "\\" in rel or "\x00" in rel:
+        die(f"非法相对路径：{rel}")
+    parts = [p for p in rel.split("/") if p not in ("", ".")]
+    if any(p == ".." for p in parts):
+        die(f"路径不得越界（包含 ..）：{rel}")
+    return "/".join(parts)
+
+
+def safe_version(name):
+    """版本名只允许单层文件名，禁止路径分隔与 ..。"""
+    if not isinstance(name, str) or name in ("", ".", ".."):
+        die(f"非法版本名：{name}")
+    if "/" in name or "\\" in name or "\x00" in name or os.path.basename(name) != name:
+        die(f"版本名不得包含路径：{name}")
+    return name
+
+
+def ensure_inside(root, path):
+    """realpath 后必须仍在项目根内，防止符号链接/.. 逃逸。"""
+    real_root = os.path.realpath(root)
+    real = os.path.realpath(path)
+    if real != real_root and not real.startswith(real_root + os.sep):
+        die(f"路径越界：{path}")
+
+
+def manifest_map(pdir):
+    """读 MANIFEST.sha256 成 {相对路径: sha256}；没有清单返回空表。"""
+    out = {}
+    f = os.path.join(pdir, "MANIFEST.sha256")
+    if not os.path.isfile(f):
+        return out
+    with open(f, encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            m = re.match(r"^([0-9a-f]{64})\s+\*?(.+)$", line.rstrip("\n"))
+            if m:
+                out[m.group(2).lstrip("./")] = m.group(1)
+    return out
+
+
+def sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def turn_dirs(pdir):
+    out = []
+    for name in os.listdir(pdir):
+        m = re.fullmatch(r"turn-(\d+)", name)
+        if m and os.path.isdir(os.path.join(pdir, name)):
+            out.append((int(m.group(1)), name))
+    return sorted(out)
+
+
+def cmd_list(args):
+    pdir = project_dir(args.project)
+    rel = safe_rel(args.rel)
+    hits = []
+    for n, name in turn_dirs(pdir):
+        f = os.path.join(pdir, name, rel)
+        if os.path.isfile(f):
+            hits.append((n, name, f, os.path.getsize(f)))
+    print(f"# 项目 {args.project} / {rel}")
+    print(f"# turn 副本：{len(hits)} 个")
+    for n, name, f, size in hits:
+        print(f"  {name}\t{size} B\t{time.strftime('%Y-%m-%d %H:%M', time.localtime(os.path.getmtime(f)))}")
+    vroot = os.path.join(pdir, "_versions", rel)
+    vers = []
+    if os.path.isdir(vroot):
+        vers = sorted(os.listdir(vroot))
+    print(f"# 历史版本：{len(vers)} 个（_versions/{rel}/）")
+    for v in vers:
+        f = os.path.join(vroot, v)
+        print(f"  {v}\t{os.path.getsize(f)} B\t{time.strftime('%Y-%m-%d %H:%M', time.localtime(os.path.getmtime(f)))}")
+    latest = os.path.join(pdir, "latest", rel)
+    print(f"# latest：{'存在' if os.path.isfile(latest) else '不存在'}")
+
+
+def ensure_target_outside_archive(dst):
+    """恢复目标不得落在归档根内（防止把恢复内容写回归档）。"""
+    real_root = os.path.realpath(ROOT)
+    real_parent = os.path.realpath(os.path.dirname(os.path.abspath(dst)))
+    if real_parent == real_root or real_parent.startswith(real_root + os.sep):
+        die(f"恢复目标不能位于归档根内：{dst}")
+
+
+def copy_verified(src, dst, force):
+    # 目标端若是符号链接，--force 会顺着链接写回归档根（真机实测边界），必须先拒绝。
+    if os.path.lexists(dst) and os.path.islink(dst):
+        die(f"目标路径是符号链接，拒绝写入：{dst}")
+    if os.path.exists(dst) and not force:
+        die(f"目标已存在（加 --force 覆盖）：{dst}")
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    shutil.copy2(src, dst)
+    digest = sha256(dst)
+    print(f"已恢复：{dst}")
+    print(f"sha256：{digest}")
+    return digest
+
+
+def cmd_file(args):
+    pdir = project_dir(args.project)
+    rel = safe_rel(args.rel)
+    if args.version:
+        version = safe_version(args.version)
+        src = os.path.join(pdir, "_versions", rel, version)
+    elif args.turn:
+        src = os.path.join(pdir, f"turn-{int(args.turn):02d}", rel)
+    else:
+        src = os.path.join(pdir, "latest", rel)
+    ensure_inside(pdir, src)
+    if os.path.islink(src):
+        die(f"拒绝恢复符号链接（可能指向归档外）：{src}")
+    if not os.path.isfile(src):
+        die(f"源不存在：{src}")
+    if args.version:
+        rel_key = None  # 版本文件不在清单里，按内容自校
+    elif args.turn:
+        rel_key = f"turn-{int(args.turn):02d}/{rel}"
+    else:
+        rel_key = f"latest/{rel}"
+    to = args.to or os.path.join(os.getcwd(), "dsha-restore-" + time.strftime("%Y%m%d-%H%M%S"))
+    dst = os.path.join(to, os.path.basename(rel))
+    ensure_target_outside_archive(dst)
+    digest = copy_verified(src, dst, args.force)
+    expect = manifest_map(pdir).get(rel_key) if rel_key else None
+    if expect and digest != expect and not args.force:
+        os.remove(dst)
+        die(f"恢复内容与清单不一致，已删除副本：{dst}")
+    if expect and digest == expect:
+        print("清单校验：一致")
+
+
+def cmd_turn(args):
+    pdir = project_dir(args.project)
+    name = f"turn-{int(args.turn):02d}"
+    src = os.path.join(pdir, name)
+    ensure_inside(pdir, src)
+    if not os.path.isdir(src):
+        die(f"轮次目录不存在：{src}")
+    to = args.to or os.path.join(os.getcwd(), f"dsha-restore-{args.project}-{name}-" + time.strftime("%Y%m%d-%H%M%S"))
+    dst = os.path.join(to, name)
+    if os.path.exists(dst) and not args.force:
+        die(f"目标已存在（加 --force 覆盖）：{dst}")
+    ensure_target_outside_archive(dst)
+    if os.path.islink(dst):
+        die(f"恢复目标目录是符号链接，拒绝写入：{dst}")
+    os.makedirs(dst, exist_ok=True)
+    copied = 0
+    for root_dir, dirs, files in os.walk(src, followlinks=False):
+        rel_dir = os.path.relpath(root_dir, src)
+        out_dir = dst if rel_dir == "." else os.path.join(dst, rel_dir)
+        os.makedirs(out_dir, exist_ok=True)
+        # 目录符号链接：不进入、直接拒绝（防止越界到归档外）。
+        for name in list(dirs):
+            p = os.path.join(root_dir, name)
+            if os.path.islink(p):
+                die(f"整轮恢复遇到目录符号链接，已拒绝：{p}")
+        for name in files:
+            p = os.path.join(root_dir, name)
+            if os.path.islink(p):
+                die(f"整轮恢复遇到文件符号链接，已拒绝：{p}")
+            shutil.copy2(p, os.path.join(out_dir, name))
+            copied += 1
+    print(f"已恢复整轮：{dst}（{copied} 个文件，符号链接一律拒绝）")
+
+
+def cmd_verify(args):
+    pdir = project_dir(args.project)
+    manifest = os.path.join(pdir, "MANIFEST.sha256")
+    if not os.path.isfile(manifest):
+        die(f"清单不存在：{manifest}")
+    ok = bad = missing = 0
+    with open(manifest, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            line = line.rstrip("\n")
+            if not line or line.startswith("#"):
+                continue
+            m = re.match(r"^([0-9a-f]{64})\s+\*?(.+)$", line)
+            if not m:
+                continue
+            digest, rel = m.group(1), m.group(2).lstrip("./")
+            path = os.path.join(pdir, rel)
+            if not os.path.isfile(path):
+                missing += 1
+                print(f"MISSING  {rel}")
+                continue
+            if sha256(path) == digest:
+                ok += 1
+            else:
+                bad += 1
+                print(f"MISMATCH {rel}")
+    print(f"# 校验完成：OK {ok} / 不一致 {bad} / 缺失 {missing}")
+    sys.exit(0 if bad == 0 and missing == 0 else 1)
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="dsha-restore")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("list"); p.add_argument("project"); p.add_argument("rel"); p.set_defaults(fn=cmd_list)
+    p = sub.add_parser("file"); p.add_argument("project"); p.add_argument("rel")
+    p.add_argument("--turn", type=int); p.add_argument("--version"); p.add_argument("--to")
+    p.add_argument("--force", action="store_true"); p.set_defaults(fn=cmd_file)
+    p = sub.add_parser("turn"); p.add_argument("project"); p.add_argument("turn", type=int)
+    p.add_argument("--to"); p.add_argument("--force", action="store_true"); p.set_defaults(fn=cmd_turn)
+    p = sub.add_parser("verify"); p.add_argument("project"); p.set_defaults(fn=cmd_verify)
+    args = ap.parse_args()
+    args.fn(args)
+
+
+if __name__ == "__main__":
+    main()

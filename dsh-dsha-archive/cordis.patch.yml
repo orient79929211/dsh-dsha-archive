@@ -1,0 +1,22 @@
+# dsh-dsha-archive bundle patch: 按对话编号 + 轮次镜像 agent 主动创建的文件。
+# 安装后挂在 profile 里；不想归档时把这条 disable 或移除。
+#
+# 2026-11-03 修：记忆换主（dsh-memoir → dsh-memory）后，默认记忆源还指着
+# $DSH_HOME/dsh-memoir.json，导致【记忆】项目停在 11-02 不再更新。
+# 显式列出新旧两套记忆源；目录需要 memoryIncludeSnapshots: true 才会递归。
+- insert:
+    - id: dsha-archive
+      name: dsh-dsha-archive
+      config:
+        targetRoot: /storage/emulated/0/Download/DSHA/项目编号
+        registryPath: /root/.agents/dsha-projects.tsv
+        turnDirs: true
+        keepMarker: .dsha-keep
+        maxFileMB: 128
+        memoryProject: '【记忆】'
+        memoryIncludeSnapshots: true
+        memorySources:
+          - /root/.dsh/dsh-memoir.json
+          - /root/.dsh/dsh-memoir.settings.json
+          - /root/DSH/PROJECT_MEMORY.md
+          - /root/.dsh/memory

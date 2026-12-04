@@ -1,0 +1,53 @@
+{
+  "name": "dsh-dsha-archive",
+  "version": "0.1.4",
+  "description": "DSH 对话产物自动归档 / DSH Conversation Artifacts Archive：每轮扫描工作区变化（含 bash/pandoc/下载产物）+ write/edit/dsha_keep 三通道，保留历史版本，可恢复与校验",
+  "private": true,
+  "type": "module",
+  "main": "./index.mjs",
+  "exports": {
+    ".": "./index.mjs",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.mjs",
+    "lib",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "README.md",
+    "TEST-REPORT.md",
+    "test"
+  ],
+  "dsh": {
+    "manifestVersion": 1,
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "^4.0.1",
+    "@deepseek-ai/schemastery": "^3.18.2",
+    "@deepseek-ai/dsh-tools": ">=0.2.1-0 <0.3.0",
+    "@deepseek-ai/dsh-session": ">=0.2.1-0 <0.3.0"
+  },
+  "engines": {
+    "node": "^22.19.0 || >=24.0.0"
+  },
+  "scripts": {
+    "test": "node --test \"test/*.test.mjs\"",
+    "simulate": "node test/simulate.mjs"
+  },
+  "license": "MIT",
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "archive",
+    "backup",
+    "snapshot",
+    "workspace"
+  ]
+}

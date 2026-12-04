@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "DSHA Turn Archive",
+    "description": "Mirrors files the agent created in this conversation into Download/DSHA per conversation and turn, with latest, old versions, and a SHA-256 manifest."
+  }
+}

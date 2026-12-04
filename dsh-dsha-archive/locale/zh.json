@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "DSHA 按轮次归档",
+    "description": "把本对话里 agent 主动创建的文件按对话编号与轮次镜像到手机 Download/DSHA，带 latest、旧版本与 SHA-256 清单。"
+  }
+}
